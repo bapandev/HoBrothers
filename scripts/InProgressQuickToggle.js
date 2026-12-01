@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nifty – In Progress Quick Toggle
 // @namespace    https://hbusa.nifty.pm/
-// @version      1.4.2
+// @version      1.4.3
 // @description  One-click In Progress tag toggle in the Comments header (beside Show activity). No pop-up alerts.
 // @match        https://hbusa.nifty.pm/*
 // @run-at       document-idle
@@ -70,7 +70,7 @@
   // The element in the task's Tags list that shows "In Progress"
   function tagChip(c) {
     if (!c.list) return null;   // task has no tags at all
-    const hits = all(c.list, '.status-chip, .labels-list-item-text, .labels-list-item')
+    const hits = all(c.list, '.kit-tag, .status-chip, .labels-list-item-text, .labels-list-item')
       .filter(el => exact(el, TAG) &&
         el.closest('.labels-list') === c.list);   // only real Tags chips
     // outermost chip (so we can find its remove "x" inside)
@@ -116,7 +116,7 @@
   function chipRemoveButton(c) {
     const chip = tagChip(c);
     if (!chip) return null;
-    const scope = chip.closest('.labels-list-item, .status-chip') || chip;
+    const scope = chip.closest('.kit-tag, .labels-list-item, .status-chip') || chip;
     return scope.querySelector(
       '[aria-label*="remove" i], [title*="remove" i], .remove, .close, ' +
       'svg.lucide-x, svg[class*="lucide-x"], .icon-close, .icon-x'
