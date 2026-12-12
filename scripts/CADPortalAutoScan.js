@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Nifty CAD - Copy Job No + NEW/REV  ➜  CAD Portal Auto-Scan
 // @namespace    hobrothers-cad
-// @version      3.2
-// @description  Nifty: shows Job No, NEW/REV + version, designer; Copy sends it to the CAD Portal. Portal: a single "Fill + Add" button in the Assign To card fills Bin (B-NEWCAD / B-CADREV) + Employee and adds the job. v3.2: after Fill + Add the job is filled and checked in BC, then a CONFIRM box shows Job → Bin / Employee — nothing is carried out until you press YES (NO clears it). Then it then asks "PRICE CAD? YES/NO" — YES adds the same job to B-PRICECAD · Priti and carries that out.
+// @version      3.3
+// @description  Nifty: shows Job No, NEW/REV + version, designer; Copy sends it to the CAD Portal. Portal: a single "Fill + Add" button in the Assign To card fills Bin (B-NEWCAD / B-CADREV) + Employee and adds the job, asks CONFIRM YES/NO before Carry Out, then asks PRICE CAD YES/NO (B-PRICECAD · Priti). v3.3: works without GM_* functions (e.g. when run from a loader) — the portal then reads the job from the clipboard that Nifty's Copy button filled.
 // @match        https://hbusa.nifty.pm/*
 // @match        https://cad.hobrothers.com/*
 // @grant        GM_setValue
@@ -15,6 +15,9 @@
 
   const STORE_KEY = 'hb_last_job';
   const BIN = { NEW: 'B-NEWCAD', REV: 'B-CADREV' };
+  // GM storage is only there when run directly by Tampermonkey with @grant.
+  // Without it, Nifty → Portal goes through the clipboard instead.
+  const HAS_GM = typeof GM_setValue === 'function' && typeof GM_getValue === 'function';
 
   /* ---------------- shared helpers ---------------- */
   function copy(text) {
@@ -30,13 +33,21 @@
     else fallback();
   }
 
+  // "J088021 | REV V4 | Shibam Khanra"  →  job info
+  function parseJobText(s) {
+    const m = (s || '').trim().match(/^(J\d{5,7})\s*\|\s*(NEW|REV)(?:\s*(V\d{1,2}))?\s*(?:\|\s*(.+))?$/i);
+    if (!m) return null;
+    const by = (m[4] || '').trim();
+    return { job: m[1].toUpperCase(), type: m[2].toUpperCase(), ver: (m[3] || '').toUpperCase(), by, board: by, text: s.trim() };
+  }
+
   if (location.hostname === 'hbusa.nifty.pm') nifty();
   else if (location.hostname === 'cad.hobrothers.com') portal();
 
   /* =================================================================
      NIFTY SIDE
-     v3.1: version is read only from iJewel comments (e.g. "V1 https://ijewel3d…").
-           File attachments like "J074544-V2.3dm" no longer count as a version.
+     version is read only from iJewel comments (e.g. "V1 https://ijewel3d…").
+     File attachments like "J074544-V2.3dm" do not count as a version.
      ================================================================= */
   function nifty() {
     const BOX_ID = 'hb-jobcopy-box';
@@ -59,7 +70,6 @@
           const body = m.querySelector('.message-body')?.innerText || '';
           const links = [...m.querySelectorAll('a')].map(a => a.href || '');
           const hasIjewel = /ijewel3d\.com/i.test(body) || links.some(h => /ijewel3d\.com/i.test(h));
-          // attachment comments (files uploaded to Nifty) — names like J074544-V2.3dm
           const isFile = links.some(h => /api\.nifty\.pm\/files\//i.test(h));
           return { user, body, hasIjewel, isFile };
         });
@@ -70,8 +80,8 @@
       let maxV = 0;
       list.forEach(c => {
         const text = c.body
-          .replace(/https?:\/\/\S+/gi, ' ')          // drop links
-          .replace(/\S+\.[a-z0-9]{2,5}\b/gi, ' ');    // drop file names (xxx-V2.3dm, .stl, .jpg…)
+          .replace(/https?:\/\/\S+/gi, ' ')
+          .replace(/\S+\.[a-z0-9]{2,5}\b/gi, ' ');
         (text.match(/\bV\s?(\d{1,2})(?!\d)/gi) || []).forEach(v => {
           const n = parseInt(v.replace(/\D/g, ''), 10);
           if (n > maxV) maxV = n;
@@ -96,7 +106,6 @@
       if (!ijewel.length) {
         return { job, type: 'NEW', ver: '', by: board, board, text: `${job} | NEW${board ? ' | ' + board : ''}` };
       }
-      // 1) version from iJewel comments only; 2) fallback: other text comments (not attachments)
       let maxV = maxVersion(ijewel);
       if (!maxV) maxV = maxVersion(comments.filter(c => !c.isFile));
       const ver = maxV ? 'V' + maxV : '';
@@ -110,7 +119,8 @@
     }
 
     function send(info) {
-      GM_setValue(STORE_KEY, JSON.stringify({ ...info, ts: Date.now() }));
+      if (!HAS_GM) return; // clipboard copy is enough — the portal reads it
+      try { GM_setValue(STORE_KEY, JSON.stringify({ ...info, ts: Date.now() })); } catch {}
     }
 
     const CLIP_SVG =
@@ -175,10 +185,9 @@
 
   /* =================================================================
      CAD PORTAL SIDE
-     v3.2: ⚡ FILL + ADD → fill + BC check → CONFIRM (YES / NO) → Carry Out
-     (with CONFIRM = false the old 3-sec countdown is used instead)
+     ⚡ FILL + ADD → fill + BC check → CONFIRM (YES / NO) → Carry Out
        → PRICE CAD? YES / NO → YES: B-PRICECAD · PRITI → Carry Out
-     Progress bar inside the button; job · NEW/REV · designer shown below it.
+     Without GM storage the job is read from the clipboard on click.
      ================================================================= */
   function portal() {
     const BOX_ID = 'hb-autoscan-box';
@@ -187,17 +196,17 @@
     const PRICE_EMP = 'PRITI'; // BC code for Priti Singh
     const ASK_PRICE = true;    // true = ask PRICE CAD YES/NO · false = always do Price CAD automatically
     const DELAY = 3000;        // countdown before starting (ms) — only used when CONFIRM = false
-    const CONFIRM = true;      // true = stop before Carry Out and ask YES / NO (main job and Price CAD)
+    const CONFIRM = true;      // true = stop before Carry Out and ask YES / NO
     const C = { orange: '#e8590c', run: '#37515a', ok: '#15803d', bad: '#b91c1c', grey: '#8a9aa0', NEW: '#b45309', REV: '#1d4ed8' };
     const $ = s => document.querySelector(s);
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const norm = s => (s || '').toLowerCase().replace(/[^a-z]/g, '');
 
-    let current = null;   // job info from Nifty
-    let busy = false;     // a job is being processed
-    let counting = false; // 3-sec countdown running
+    let current = null;
+    let busy = false;
+    let counting = false;
     let countT, tickT, resetT;
-    let confirmDone = null, confirmT; // pending YES/NO confirmation
+    let confirmDone = null, confirmT;
 
     function setVal(el, v) {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -232,6 +241,10 @@
       r => r.querySelector('.scan-no')?.innerText.trim().toUpperCase() === job
     );
 
+    async function readClipboardJob() {
+      try { return parseJobText(await navigator.clipboard.readText()); } catch { return null; }
+    }
+
     async function openScanTab() {
       if ($('#scanJobIn') && $('#scanJobIn').offsetParent) return;
       const tab = [...document.querySelectorAll('button')].find(b => b.innerText.trim() === 'Job Scanning');
@@ -258,10 +271,8 @@
       return { ok: false, msg: 'timed out waiting for BC lookup' };
     }
 
-    // Portal result panel (#scanPanel gets class "on" after Carry Out)
     const panelOn = () => !!document.getElementById('scanPanel')?.classList.contains('on');
 
-    // Close the previous result ("Next batch →") so a fresh batch can start
     async function resetBatch() {
       if (!panelOn()) return;
       const next = [...document.querySelectorAll('button')].find(
@@ -272,7 +283,6 @@
       await sleep(200);
     }
 
-    // Fill bin + employee, clear old rows, add the job, wait for BC lookup
     async function addJob(job, bin, code, step) {
       await openScanTab();
       await resetBatch();
@@ -302,7 +312,6 @@
       if (emp.value !== code) setVal(emp, code);
     }
 
-    // Click Carry Out Assignment, wait for "Assignment carried out in Business Central"
     async function carryOut(job, step) {
       const carry = document.getElementById('btnCarry') || findCarryBtn();
       if (!carry) throw new Error('Carry Out Assignment button not found');
@@ -335,9 +344,6 @@
       el('confirm').style.display = m === 'confirm' ? 'block' : 'none';
     }
 
-    // Stop and show what is really in the portal form: Job → Bin / Employee.
-    // Resolves true on YES, false on NO. YES stays disabled while Bin or Employee is empty.
-    // You can still change Bin / Employee in the portal while this is open — it updates live.
     function askConfirm(job, prefix) {
       return new Promise(resolve => {
         const refresh = () => {
@@ -372,7 +378,6 @@
       b.style.background = b.style.borderColor = bg;
     }
 
-    // pct 0–100; ms = animation time (for the countdown)
     function setBar(pct, ms) {
       const bar = el('bar');
       if (!bar) return;
@@ -402,12 +407,15 @@
       idle(3000);
     }
 
-    // Line under the button: J088021 · REV V4 · Shibam Khanra → B-CADREV / SHIBAMKHANRA
     function renderInfo(info, note) {
       const box = el('info');
       if (!box) return;
       box.textContent = '';
-      if (!info) { box.textContent = 'No job yet — click Copy in Nifty'; box.style.color = C.grey; return; }
+      if (!info) {
+        box.textContent = HAS_GM ? 'No job yet — click Copy in Nifty' : 'Click Copy in Nifty, then ⚡ FILL + ADD (reads clipboard)';
+        box.style.color = C.grey;
+        return;
+      }
       box.style.color = '#37515a';
       const add = (t, css) => { const s = document.createElement('span'); s.textContent = t; if (css) s.style.cssText = css; box.appendChild(s); };
       const code = resolveEmployee(info);
@@ -479,7 +487,6 @@
       else priceCad(info.job);
     }
 
-    // NO pressed: remove the job row so nothing is left half-done
     function notCarried() {
       document.querySelectorAll('.scan-row .scan-rm').forEach(b => b.click());
       result('✕ NOT CARRIED OUT', C.grey);
@@ -551,8 +558,14 @@
       if (header && header.nextSibling) card.insertBefore(box, header.nextSibling);
       else card.prepend(box);
 
-      box.querySelector('[data-k=fill]').onclick = () => {
+      box.querySelector('[data-k=fill]').onclick = async () => {
         if (busy || counting) return;
+        if (!HAS_GM) {
+          const info = await readClipboardJob();
+          if (!info) { result('✕ CLICK COPY IN NIFTY FIRST', C.bad, 'Clipboard has no "J…… | NEW/REV" text'); return; }
+          show(info);
+        }
+        if (!current) return;
         if (CONFIRM) run(current); else startCountdown();
       };
       box.querySelector('[data-k=cyes]').onclick = () => { if (confirmDone && !el('cyes').disabled) confirmDone(true); };
@@ -560,7 +573,7 @@
       box.querySelector('[data-k=cancel]').onclick = cancel;
       box.querySelector('[data-k=yes]').onclick = () => priceCad(el('ask').dataset.job);
       box.querySelector('[data-k=no]').onclick = () => { mode('fill'); setBtn(LABEL, C.orange); setBar(0); show(current); };
-      if (confirmDone) setTimeout(() => mode('confirm'), 0); // box was rebuilt while waiting for YES/NO
+      if (confirmDone) setTimeout(() => mode('confirm'), 0);
       return box;
     }
 
@@ -571,20 +584,24 @@
       renderInfo(info);
       if (busy || counting) return;
       const btn = el('fill');
-      btn.disabled = !info;
-      btn.style.opacity = info ? '1' : '.5';
+      const usable = !!info || !HAS_GM;
+      btn.disabled = !usable;
+      btn.style.opacity = usable ? '1' : '.5';
       btn.title = info
         ? (CONFIRM ? `${info.text}\nClick to fill — you confirm YES before Carry Out` : `${info.text}\nClick, then you have ${DELAY / 1000} sec to cancel`)
-        : 'No job yet — click Copy in Nifty';
+        : (HAS_GM ? 'No job yet — click Copy in Nifty' : 'Click Copy in Nifty first — this reads the job from the clipboard');
     }
 
-    const load = () => { try { return JSON.parse(GM_getValue(STORE_KEY, 'null')); } catch { return null; } };
+    const load = () => {
+      if (!HAS_GM) return null;
+      try { return JSON.parse(GM_getValue(STORE_KEY, 'null')); } catch { return null; }
+    };
     show(load());
-    if (typeof GM_addValueChangeListener === 'function') {
+    if (HAS_GM && typeof GM_addValueChangeListener === 'function') {
       GM_addValueChangeListener(STORE_KEY, (k, o, n) => {
         try {
-          if (counting) cancel(); // a new job arrived mid-countdown → don't start the old one
-          if (confirmDone) confirmDone(false); // new job arrived while asking YES/NO → don't carry out the old one
+          if (counting) cancel();
+          if (confirmDone) confirmDone(false);
           show(JSON.parse(n));
         } catch {}
       });
