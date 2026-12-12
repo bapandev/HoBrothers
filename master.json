@@ -1,5 +1,5 @@
 {
-  "version": "1.0.6",
+  "version": "1.0.7",
   "scripts": [
     {
       "name": "iJewel Drive - Public Share Toggle",
@@ -48,6 +48,12 @@
       "enabled": true,
       "matches": ["https://ijewel3d.com/*", "https://*.ijewel3d.com/*"],
       "file": "scripts/iJewelTopBarTools.js"
+    },
+    {
+      "name": "Nifty CAD - Copy Job No + NEW/REV ➜ CAD Portal Auto-Scan",
+      "enabled": true,
+      "matches": ["https://hbusa.nifty.pm/*", "https://cad.hobrothers.com/*"],
+      "file": "scripts/CADPortalAutoScan.js"
     }
   ]
 }
