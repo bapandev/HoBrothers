@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Nifty CAD - Copy Job No + NEW/REV  ➜  CAD Portal Auto-Scan
 // @namespace    hobrothers-cad
-// @version      3.3
-// @description  Nifty: shows Job No, NEW/REV + version, designer; Copy sends it to the CAD Portal. Portal: a single "Fill + Add" button in the Assign To card fills Bin (B-NEWCAD / B-CADREV) + Employee and adds the job, asks CONFIRM YES/NO before Carry Out, then asks PRICE CAD YES/NO (B-PRICECAD · Priti). v3.3: works without GM_* functions (e.g. when run from a loader) — the portal then reads the job from the clipboard that Nifty's Copy button filled.
+// @version      3.4
+// @description  v3.4: version read even when "V2" and the iJewel link are separate messages; designer = board owner first; all versions on the same day = NEW. Nifty:shows Job No, NEW/REV + version, designer; Copy sends it to the CAD Portal. Portal: a single "Fill + Add" button in the Assign To card fills Bin (B-NEWCAD / B-CADREV) + Employee and adds the job, asks CONFIRM YES/NO before Carry Out, then asks PRICE CAD YES/NO (B-PRICECAD · Priti). v3.3: works without GM_* functions (e.g. when run from a loader) — the portal then reads the job from the clipboard that Nifty's Copy button filled.
 // @match        https://hbusa.nifty.pm/*
 // @match        https://cad.hobrothers.com/*
 // @grant        GM_setValue
@@ -71,7 +71,11 @@
           const links = [...m.querySelectorAll('a')].map(a => a.href || '');
           const hasIjewel = /ijewel3d\.com/i.test(body) || links.some(h => /ijewel3d\.com/i.test(h));
           const isFile = links.some(h => /api\.nifty\.pm\/files\//i.test(h));
-          return { user, body, hasIjewel, isFile };
+          const isActivity = m.classList.contains('discussion-activity-item');
+          // day heading of the group this comment sits in ("Tuesday, December 8", "Today")
+          const day = (m.closest('.discusison-day-group, .discussion-day-group')
+            ?.querySelector(':scope > .discussion-item-divider')?.innerText || '').trim();
+          return { user, body, hasIjewel, isFile, isActivity, day };
         });
     }
 
@@ -102,15 +106,26 @@
       if (!job) return null;
       const board = getBoardDesigner();
       const comments = getComments();
-      const ijewel = comments.filter(c => c.hasIjewel);
+      // An iJewel link posted as its own message right after "V2" (same user)
+      // is read together with that message, so the version is not lost.
+      const ijewel = comments.map((c, i) => {
+        if (!c.hasIjewel) return null;
+        const p = comments[i - 1];
+        return (p && !p.isActivity && !p.isFile && !p.hasIjewel && p.user === c.user)
+          ? { ...c, body: p.body + '\n' + c.body } : c;
+      }).filter(Boolean);
       if (!ijewel.length) {
         return { job, type: 'NEW', ver: '', by: board, board, text: `${job} | NEW${board ? ' | ' + board : ''}` };
       }
       let maxV = maxVersion(ijewel);
       if (!maxV) maxV = maxVersion(comments.filter(c => !c.isFile));
       const ver = maxV ? 'V' + maxV : '';
-      const by = ijewel[ijewel.length - 1].user || board;
-      if (maxV <= 1) {
+      // designer whose board the job is on comes first; iJewel poster only if no board
+      const by = board || ijewel[ijewel.length - 1].user;
+      // all iJewel versions (V1, V2 …) posted on the same day = still a NEW job
+      const firstDay = ijewel[0].day, lastDay = ijewel[ijewel.length - 1].day;
+      const sameDay = !!firstDay && firstDay === lastDay;
+      if (maxV <= 1 || sameDay) {
         const text = `${job} | NEW${ver ? ' ' + ver : ''}${by ? ' | ' + by : ''}`;
         return { job, type: 'NEW', ver, by, board, text };
       }
