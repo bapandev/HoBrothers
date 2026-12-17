@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         iJewel3D Tools (View ⇄ Playground + Top Bar Tools)
+// @name         iJewel3D Tools (View ⇄ Playground + Top Bar Tools + Standard Views)
 // @namespace    hobrothers.cad
-// @version      4.0
-// @description  "Open in Playground"/"Open in View" switch button on iJewel Drive file pages, plus top-bar tools in the Playground: Show/Hide all & selected, Clear selection, Render Preset, Reset Camera, Logo Search, Hierarchy, Box Select.
+// @version      5.0
+// @description  "Open in Playground"/"Open in View" switch button on iJewel Drive file pages, top-bar tools in the Playground (Show/Hide all & selected, Clear selection, Render Preset, Reset Camera, Logo Search, Hierarchy, Box Select), plus a Standard Views bar (Front/Back/Left/Right/Top/Bottom/Iso) on View and Playground pages.
 // @match        https://ijewel3d.com/*
 // @match        https://*.ijewel3d.com/*
 // @grant        none
@@ -11,11 +11,16 @@
 // Picking panel: Ctrl+click names = mark (orange), Ctrl+Shift+click = mark range, Shift+click tick boxes = range.
 // Box Select: B = toggle, Esc = off. Drag L→R = window, R→L = crossing. Shift+drag add, Ctrl+drag remove.
 // View ⇄ Playground: Ctrl/Cmd-click or middle-click opens in a new tab.
+// Standard Views: Alt+1 Front, Alt+2 Back, Alt+3 Left, Alt+4 Right, Alt+5 Top, Alt+6 Bottom, Alt+0 Iso.
+//   Shift+click a view button (or Shift+Alt+key) = jump instantly. Keeps the current zoom distance.
+// v5.0: merged the "Standard Views" script into this one.
 // v4.0: merged the "View ⇄ Playground button" script into this one.
 // v3.1: Render Preset always leaves Ground > Visible UNCHECKED (never toggles it back on).
 
 (function () {
   'use strict';
+  if (window.__hbIjewelTools) return;
+  window.__hbIjewelTools = true;
 
   const sleep = t => new Promise(r => setTimeout(r, t));
 
@@ -32,6 +37,20 @@
     #cc-topbar button:active{background:#000}
     #cc-topbar button.cc-on{background:#2563eb}
     #cc-topbar .cc-div{width:1px;height:20px;background:#ccc;margin:0 3px}
+
+    #hb-viewbar{position:fixed;z-index:2147483000;display:none;align-items:center;gap:4px;padding:5px;
+      background:rgba(255,255,255,.92);border:1px solid #e5e7eb;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.12);
+      font:400 12px DMSans-regular,Inter,Arial,sans-serif;user-select:none}
+    #hb-viewbar button{height:26px;padding:0 9px;border:0;border-radius:8px;background:#222;color:#fff;cursor:pointer;
+      font:inherit;white-space:nowrap;transition:background .15s}
+    #hb-viewbar button:hover{background:#444}
+    #hb-viewbar button.hb-on{background:#2563eb}
+    #hb-viewbar .hb-div{width:1px;height:18px;background:#d1d5db;margin:0 2px}
+    #hb-viewbar .hb-min{background:transparent;color:#555;padding:0 6px}
+    #hb-viewbar .hb-min:hover{background:#f3f4f6}
+    #hb-viewbar.hb-collapsed button:not(.hb-min),#hb-viewbar.hb-collapsed .hb-div{display:none}
+    #hb-viewbar-toast{position:fixed;z-index:2147483001;left:50%;top:70px;transform:translateX(-50%);background:#111;color:#fff;
+      padding:8px 14px;border-radius:8px;font:13px Arial;opacity:0;transition:opacity .2s;pointer-events:none}
   `;
   document.head.appendChild(style);
 
@@ -540,6 +559,173 @@
     if (!ok) { if (window.__boxSel) window.__boxSel.destroy(); return; }
     if (!window.__boxSel || window.__boxSel.viewer !== vw || window.__boxSel.canvas !== vw._canvas) installBox(vw);
   }, 1000);
+
+  /* =====================================================================
+     4) STANDARD VIEWS (Front / Back / Left / Right / Top / Bottom / Iso)
+     ===================================================================== */
+  // Direction from the target to the camera (Y is up in iJewel / three.js).
+  // Top/Bottom get a tiny Z nudge so the orbit controls keep a stable "up" (front of the piece at the bottom of the screen).
+  const VIEWS = [
+    { id: 'front',  label: 'Front',  key: '1', dir: [0, 0, 1] },
+    { id: 'back',   label: 'Back',   key: '2', dir: [0, 0, -1] },
+    { id: 'left',   label: 'Left',   key: '3', dir: [-1, 0, 0] },
+    { id: 'right',  label: 'Right',  key: '4', dir: [1, 0, 0] },
+    { id: 'top',    label: 'Top',    key: '5', dir: [0, 1, 0.0005] },
+    { id: 'bottom', label: 'Bottom', key: '6', dir: [0, -1, 0.0005] },
+    { id: 'iso',    label: 'Iso',    key: '0', dir: [1, 0.8, 1] },
+  ];
+  const VB_ANIM_MS = 450;
+
+  // the largest visible viewer on the page
+  function vbViewer() {
+    const list = window.webGiViewers;
+    if (!list || !list.length) return null;
+    let best = null, bestArea = 0;
+    for (const v of list) {
+      const c = v && (v._canvas || v.canvas);
+      if (!c || !c.isConnected || !v.scene || !v.scene.activeCamera) continue;
+      const r = c.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) { bestArea = area; best = v; }
+    }
+    return best;
+  }
+
+  // turn off the idle "interaction prompt" wiggle / auto-rotate so they don't pull the camera away
+  function vbQuiet(v) {
+    const p = v.plugins || {};
+    const ip = p.InteractionPromptPlugin;
+    if (ip) { try { ip.stopAnimation && ip.stopAnimation(); } catch (e) {} ip.enabled = false; ip.autoStart = false; }
+    const cv = p.CameraViews;
+    if (cv && cv.stopAllAnimations) { try { cv.stopAllAnimations(); } catch (e) {} }
+    const cam = v.scene.activeCamera;
+    if (cam.controls) cam.controls.autoRotate = false;
+  }
+
+  let vbAnimId = 0, vbAnimEndAt = 0;
+  const vbNorm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  const vbAnimating = () => performance.now() < vbAnimEndAt;
+
+  function vbGoTo(view, instant) {
+    const v = vbViewer();
+    if (!v) { vbFlash('Viewer not ready'); return; }
+    vbAnimEndAt = performance.now() + (instant ? 50 : VB_ANIM_MS + 100);
+    vbQuiet(v);
+    const cam = v.scene.activeCamera;
+    const t = cam.target ? cam.target.clone() : (cam.controls && cam.controls.target.clone());
+    if (!t) return;
+    const p0 = cam.position.clone().sub(t);
+    const dist = p0.length() || 10;
+    const from = vbNorm([p0.x, p0.y, p0.z]);
+    const to = vbNorm(view.dir);
+
+    const apply = d => {
+      cam.position.set(t.x + d[0] * dist, t.y + d[1] * dist, t.z + d[2] * dist);
+      cam.positionTargetUpdated ? cam.positionTargetUpdated(true) : (cam.controls && cam.controls.update());
+      v.setDirty && v.setDirty();
+    };
+
+    const myId = ++vbAnimId;
+    if (instant) { apply(to); vbSetActive(view.id); return; }
+
+    // slerp between directions (falls back to lerp when nearly opposite/identical)
+    const dot = Math.max(-1, Math.min(1, from[0] * to[0] + from[1] * to[1] + from[2] * to[2]));
+    const om = Math.acos(dot), so = Math.sin(om);
+    const start = performance.now();
+    const ease = x => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
+    (function step(now) {
+      if (myId !== vbAnimId) return;
+      const k = ease(Math.min(1, (now - start) / VB_ANIM_MS));
+      let d;
+      if (so < 1e-3) d = vbNorm(from.map((f, i) => f + (to[i] - f) * k));
+      else {
+        const a = Math.sin((1 - k) * om) / so, b = Math.sin(k * om) / so;
+        d = vbNorm(from.map((f, i) => a * f + b * to[i]));
+      }
+      apply(k >= 1 ? to : d);
+      if (k < 1) requestAnimationFrame(step);
+    })(start);
+    vbSetActive(view.id);
+  }
+
+  /* ---------- view bar UI ---------- */
+  const vbBar = document.createElement('div');
+  vbBar.id = 'hb-viewbar';
+  const vbBtns = {};
+  VIEWS.forEach(view => {
+    if (view.id === 'iso' || view.id === 'top') { const d = document.createElement('span'); d.className = 'hb-div'; vbBar.appendChild(d); }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = view.label;
+    b.title = `${view.label} view  (Alt+${view.key})  ·  Shift-click = instant`;
+    b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); vbGoTo(view, e.shiftKey); });
+    vbBtns[view.id] = b;
+    vbBar.appendChild(b);
+  });
+  const vbMin = document.createElement('button');
+  vbMin.type = 'button';
+  vbMin.className = 'hb-min';
+  let vbCollapsed = false;
+  try { vbCollapsed = localStorage.getItem('hbViewbarCollapsed') === '1'; } catch (e) {}
+  const vbRenderMin = () => {
+    vbBar.classList.toggle('hb-collapsed', vbCollapsed);
+    vbMin.textContent = vbCollapsed ? '◧ Views' : '–';
+    vbMin.title = vbCollapsed ? 'Show view buttons' : 'Hide view buttons';
+  };
+  vbMin.addEventListener('click', e => {
+    e.stopPropagation(); vbCollapsed = !vbCollapsed;
+    try { localStorage.setItem('hbViewbarCollapsed', vbCollapsed ? '1' : '0'); } catch (er) {}
+    vbRenderMin();
+  });
+  vbBar.appendChild(vbMin);
+  vbRenderMin();
+  // keep clicks on the bar from orbiting / selecting in the viewer
+  ['pointerdown', 'mousedown', 'wheel'].forEach(ev => vbBar.addEventListener(ev, e => e.stopPropagation()));
+  document.body.appendChild(vbBar);
+
+  const vbToast = document.createElement('div');
+  vbToast.id = 'hb-viewbar-toast';
+  document.body.appendChild(vbToast);
+  let vbToastT;
+  function vbFlash(msg) { vbToast.textContent = msg; vbToast.style.opacity = '1'; clearTimeout(vbToastT); vbToastT = setTimeout(() => (vbToast.style.opacity = '0'), 1400); }
+
+  function vbSetActive(id) { Object.entries(vbBtns).forEach(([k, b]) => b.classList.toggle('hb-on', k === id)); }
+
+  // clear the highlight once the user orbits by hand
+  let vbLastPos = null;
+  function vbWatchManual(v) {
+    const p = v.scene.activeCamera.position;
+    const s = p.x.toFixed(3) + ',' + p.y.toFixed(3) + ',' + p.z.toFixed(3);
+    if (vbLastPos && s !== vbLastPos && !vbAnimating()) vbSetActive(null);
+    vbLastPos = s;
+  }
+
+  // place the bar at the bottom-left corner of the 3D canvas (hidden while the Logo Search popup is open)
+  function vbPlace() {
+    const v = vbViewer();
+    if (!v || document.getElementById('aro-logo-search-panel')) { vbBar.style.display = 'none'; return; }
+    const r = (v._canvas || v.canvas).getBoundingClientRect();
+    if (r.width < 200 || r.height < 150) { vbBar.style.display = 'none'; return; }
+    vbBar.style.display = 'flex';
+    vbBar.style.left = Math.max(8, r.left + 12) + 'px';
+    vbBar.style.top = Math.min(window.innerHeight - vbBar.offsetHeight - 8, r.bottom - vbBar.offsetHeight - 12) + 'px';
+    vbWatchManual(v);
+  }
+  setInterval(vbPlace, 400);
+  window.addEventListener('resize', vbPlace);
+
+  // Alt+number shortcuts (Box Select's B/Esc ignore Alt, so the two never clash)
+  document.addEventListener('keydown', e => {
+    if (!e.altKey || e.ctrlKey || e.metaKey) return;
+    const el = document.activeElement;
+    if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+    const k = (e.code || '').replace(/^(Digit|Numpad)/, '');
+    const view = VIEWS.find(x => x.key === k);
+    if (!view || !vbViewer()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    vbGoTo(view, e.shiftKey);
+  }, true);
 
   /* =====================================================================
      TOP BAR
